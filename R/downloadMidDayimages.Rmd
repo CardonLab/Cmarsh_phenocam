@@ -1,0 +1,174 @@
+---
+title: "downloadMidDayimages"
+author: "jiml"
+date: "2026-03-05"
+output: html_document
+---
+
+PhenoCam API mid-day image downloader
+
+-   Uses official API
+-   Filters by date range
+-   Downloads are available mid-day, image only, and placed into a directory labeled with the date range.
+-   Saves metadata CSV
+
+Note: The API only allows mid-day downloads. Download of images from other times of day must be done via an account at phenocam.nau.edu. Anyone can sign up for an account.
+
+# Required packages
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+suppressPackageStartupMessages({
+  library(httr2)
+  library(jsonlite)
+  library(tools)
+  library(rstudioapi)
+  library(svDialogs)
+})
+
+```
+
+## ================= USER INPUT =================
+
+```{r}
+# Get folder to save the images in
+save_folder <- tryCatch(selectDirectory(caption = "Select output folder to save images"),
+                        error = function(e) NA_character_)
+
+if (length(save_folder) == 0 || is.na(save_folder) ||save_folder %in% c("", "0")) {
+    stop("User canceled selecting save folder.")
+}
+
+# Use a simple inputfForm to get site, date range, and days to get.
+
+definput <- "cmarshtypha, 2026-01-01, 2026-02-01, 1"
+input <- dlgInput("Site, StartDate, EndDate, Every n Day:", default = definput)$res
+answer <- tryCatch({
+        trimws(strsplit(input, ",")[[1]])
+ }, error = function(e) NULL)
+if (is.null(answer) || length(answer) == 0) {
+  stop("User cancelled\n")
+} else {
+  site <- as.character(answer[[1]])
+  start_date <- as.Date(answer[[2]], format = "%Y-%m-%d")
+  end_date <- as.Date(answer[[3]], format = "%Y-%m-%d")
+  n_days <- as.numeric(answer[[4]])
+}
+```
+
+## Get the list of URLs for the requested dates
+
+```{r}
+## ---------- Date Range ----------
+dates <- as.Date(seq(from = start_date, to = end_date, by = n_days))
+
+## ---------- API Endpoint ----------
+api_url <- sprintf("https://phenocam.nau.edu/webcam/network/middayimglist/%s", site)
+
+cat("\nFetching midday image list from API...\n")
+
+req <- request(api_url) |>
+  req_user_agent("Mozilla/5.0") |>
+  req_timeout(60)
+
+api_data <- tryCatch({
+  resp <- req_perform(req)
+  resp_body_json(resp, simplifyVector = FALSE)
+}, error = function(e) {
+  stop(sprintf("API request failed: %s", conditionMessage(e)))
+})
+
+if (is.null(api_data$images)) {
+  stop("Unexpected API response format.")
+}
+
+img_structs <- api_data$images
+
+## ---------- Extract URLs ----------
+urls <- character(0)
+for (i in seq_along(img_structs)) {
+  if (!is.null(img_structs[[i]]$midimg)) {
+    urls <- c(urls, img_structs[[i]]$midimg)
+  }
+}
+
+cat(sprintf("Total images retrieved from API: %d\n\n", length(urls)))
+
+## ---------- Output Folder ----------
+output_folder <- sprintf("%s_%s_to_%s",
+                         file.path(save_folder, site),
+                         format(start_date, "%Y-%m-%d"),
+                         format(end_date, "%Y-%m-%d"))
+
+if (!dir.exists(output_folder)) {
+  dir.create(output_folder, recursive = TRUE, showWarnings = FALSE)
+}
+
+metadata <- data.frame(
+  Date = character(0),
+  Filename = character(0),
+  Status = character(0),
+  stringsAsFactors = FALSE
+)
+```
+
+## ================= MAIN LOOP =================
+
+```{r}
+for (d in seq_along(dates)) {
+  date_str <- format(dates[d], "%Y-%m-%d")
+  date_key <- format(dates[d], "%Y_%m_%d")
+
+  cat(sprintf("Processing %s\n", date_str))
+
+  # Find URL matching this date
+  pattern <- sprintf("%s_%s", site, date_key)
+  idx <- grepl(pattern, urls, fixed = TRUE)
+  day_urls <- urls[idx]
+
+  if (length(day_urls) == 0) {
+    metadata <- rbind(metadata, data.frame(Date = date_str, Filename = "", Status = "No image", stringsAsFactors = FALSE))
+    next
+  }
+
+  # Only one mid-day image expected
+  best_url <- day_urls[[1]]
+
+  # Fix relative URL
+  if (startsWith(best_url, "/")) {
+    best_url <- paste0("https://phenocam.nau.edu", best_url)
+  }
+
+  # Download image
+  path_part <- sub("\\?.*$", "", best_url)
+  fname_ext <- basename(path_part)
+  fname <- tools::file_path_sans_ext(fname_ext)
+  ext <- paste0(".", tools::file_ext(fname_ext))
+  if (identical(ext, ".")) ext <- ""
+
+  out_file <- file.path(output_folder, paste0(fname, ext))
+
+  status <- "Downloaded"
+  tryCatch({
+    cat(sprintf("  Downloading %s\n", fname))
+    dl_req <- request(best_url) |>
+      req_user_agent("Mozilla/5.0") |>
+      req_timeout(60)
+    resp <- req_perform(dl_req)
+    writeBin(resp_body_raw(resp), out_file)
+  }, error = function(e) {
+    cat(sprintf("  Download failed: %s\n", conditionMessage(e)))
+    status <<- "DownloadError"
+  })
+
+  #metadata <- rbind(metadata, data.frame(Date = date_str, Filename = paste0(fname, ext), Status = status, stringsAsFactors = FALSE))
+}
+
+## ================= SAVE METADATA =================
+csv_file <- file.path(output_folder, "metadata.csv")
+utils::write.csv(metadata, csv_file, row.names = FALSE)
+
+cat(sprintf("\nFinished.\nMetadata saved to:\n%s\n", csv_file))
+```
